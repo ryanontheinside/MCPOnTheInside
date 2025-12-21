@@ -1,12 +1,22 @@
 import { exec } from "child_process";
 import { promisify } from "util";
-import { readFile, writeFile } from "fs/promises";
-import { join, resolve } from "path";
-import { existsSync } from "fs";
+import { readFile, writeFile, mkdtemp, rm } from "fs/promises";
+import { join, resolve, isAbsolute, normalize } from "path";
+import { existsSync, statSync } from "fs";
+import { tmpdir } from "os";
 import { createTextResponse, createErrorResponse } from "../utils/response.js";
 import { formatDate } from "../utils/formatting.js";
+import { findGitRoot } from "../utils/git.js";
 
 const execAsync = promisify(exec);
+
+function isCommentResolved(comment) {
+  if (!comment.state) {
+    return false;
+  }
+  const state = String(comment.state).toUpperCase();
+  return state === 'RESOLVED';
+}
 
 function buildCommentThreads(comments) {
   const threadMap = new Map();
@@ -41,11 +51,42 @@ function buildCommentThreads(comments) {
 
 export async function handleGetPrReviewComments({ prNumber, repo, workspaceDir }) {
   try {
-    let repoPath = repo;
-    let repoRoot = resolve(workspaceDir);
+    // Validate workspaceDir is provided and not empty
+    if (!workspaceDir || typeof workspaceDir !== 'string' || workspaceDir.trim() === '') {
+      throw new Error(`Invalid workspaceDir parameter: ${workspaceDir}. Must be a non-empty string.`);
+    }
 
+    let repoPath = repo;
+    
+    // Normalize and ensure workspaceDir is an absolute path
+    let repoRoot;
+    if (isAbsolute(workspaceDir)) {
+      repoRoot = normalize(workspaceDir);
+    } else {
+      // Handle relative paths - if "." is passed, try to find git root from process.cwd()
+      if (workspaceDir === '.' || workspaceDir === './') {
+        const cwd = process.cwd();
+        const gitRoot = await findGitRoot(cwd);
+        if (gitRoot) {
+          repoRoot = gitRoot;
+        } else {
+          // Fallback to cwd if no git root found
+          repoRoot = normalize(cwd);
+        }
+      } else {
+        // Other relative paths - resolve relative to process.cwd()
+        repoRoot = normalize(resolve(workspaceDir));
+      }
+    }
+
+    // Validate the directory exists and is actually a directory
     if (!existsSync(repoRoot)) {
-      throw new Error(`Workspace directory does not exist: ${repoRoot}`);
+      throw new Error(`Workspace directory does not exist: ${repoRoot} (resolved from: ${workspaceDir})`);
+    }
+    
+    const stats = statSync(repoRoot);
+    if (!stats.isDirectory()) {
+      throw new Error(`Workspace path is not a directory: ${repoRoot} (resolved from: ${workspaceDir})`);
     }
 
     if (!repoPath) {
@@ -151,14 +192,79 @@ export async function handleGetPrReviewComments({ prNumber, repo, workspaceDir }
     }
 
     // Line-level review comments with thread info
-    const lineCommentsCommand = `gh api repos/${repoPath}/pulls/${prNumber}/comments`;
+    // Use GraphQL to get resolved status, then REST API for comment details
     let lineComments = [];
+    let commentStateMap = new Map();
+    
+    try {
+      // Use GraphQL to get comment thread resolved status
+      const [owner, repoName] = repoPath.split('/');
+      const graphqlQuery = {
+        query: `query($owner: String!, $repo: String!, $prNumber: Int!) {
+          repository(owner: $owner, name: $repo) {
+            pullRequest(number: $prNumber) {
+              reviewThreads(first: 100) {
+                nodes {
+                  isResolved
+                  comments(first: 100) {
+                    nodes {
+                      databaseId
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        variables: {
+          owner: owner,
+          repo: repoName,
+          prNumber: prNumber
+        }
+      };
+      
+      // Write GraphQL query to temp file to avoid shell escaping issues
+      const tempDir = await mkdtemp(join(tmpdir(), 'gh-pr-review-'));
+      const queryFile = join(tempDir, 'query.json');
+      await writeFile(queryFile, JSON.stringify(graphqlQuery), 'utf-8');
+      
+      try {
+        const graphqlCommand = `gh api graphql --input "${queryFile}"`;
+        const { stdout: graphqlOutput } = await execAsync(graphqlCommand, { cwd: repoRoot });
+        
+        if (graphqlOutput && graphqlOutput.trim()) {
+          const graphqlData = JSON.parse(graphqlOutput);
+          const threads = graphqlData?.data?.repository?.pullRequest?.reviewThreads?.nodes || [];
+          for (const thread of threads) {
+            const isResolved = thread.isResolved;
+            for (const comment of thread.comments.nodes) {
+              if (comment.databaseId) {
+                commentStateMap.set(comment.databaseId, isResolved ? 'RESOLVED' : null);
+              }
+            }
+          }
+        }
+      } finally {
+        // Clean up temp file
+        try {
+          await rm(tempDir, { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    } catch (error) {
+      // GraphQL failed, continue with REST API only (no resolved status)
+    }
+    
+    // Fetch comments via REST API
+    const lineCommentsCommand = `gh api repos/${repoPath}/pulls/${prNumber}/comments`;
     try {
       const { stdout: lineCommentsOutput } = await execAsync(lineCommentsCommand, { cwd: repoRoot });
       if (lineCommentsOutput && lineCommentsOutput.trim()) {
         lineComments = JSON.parse(lineCommentsOutput);
         if (Array.isArray(lineComments)) {
           for (const comment of lineComments) {
+            const resolvedState = commentStateMap.get(comment.id) || null;
             comments.push({
               id: comment.id,
               body: comment.body,
@@ -171,7 +277,8 @@ export async function handleGetPrReviewComments({ prNumber, repo, workspaceDir }
               in_reply_to_id: comment.in_reply_to_id || null,
               type: 'line_comment',
               commit_id: comment.commit_id,
-              original_commit_id: comment.original_commit_id
+              original_commit_id: comment.original_commit_id,
+              state: resolvedState
             });
           }
         }
@@ -226,6 +333,14 @@ export async function handleGetPrReviewComments({ prNumber, repo, workspaceDir }
     output.push(`| **Updated** | ${formatDate(prData.updatedAt) || 'N/A'} |`);
     output.push(``);
 
+    // PR Description
+    if (prData.body && prData.body.trim()) {
+      output.push(`### Description`);
+      output.push(``);
+      output.push(prData.body);
+      output.push(``);
+    }
+
     // Review summary table
     if (reviewsSummary.length > 0) {
       output.push(`## Review Summary`);
@@ -274,9 +389,13 @@ export async function handleGetPrReviewComments({ prNumber, repo, workspaceDir }
       output.push(``);
 
       for (const comment of generalComments) {
+        const isResolved = isCommentResolved(comment);
+        const statusText = isResolved ? 'Resolved' : 'Pending';
+        const checkbox = isResolved ? '[x]' : '[ ]';
+        
         output.push(`### Task ${taskNumber}`);
         output.push(``);
-        output.push(`- [ ] **Status:** Pending`);
+        output.push(`${checkbox} **Status:** ${statusText}`);
         output.push(``);
         output.push(`**Reviewer:** @${comment.user?.login || 'unknown'}`);
         if (comment.state) {
@@ -316,10 +435,13 @@ export async function handleGetPrReviewComments({ prNumber, repo, workspaceDir }
       for (const thread of threads) {
         const replyCount = thread.replies.length;
         const threadLabel = replyCount > 0 ? ` (${replyCount} ${replyCount === 1 ? 'reply' : 'replies'})` : '';
+        const isResolved = isCommentResolved(thread.root);
+        const statusText = isResolved ? 'Resolved' : 'Pending';
+        const checkbox = isResolved ? '[x]' : '[ ]';
 
         output.push(`### Task ${taskNumber}${threadLabel}`);
         output.push(``);
-        output.push(`- [ ] **Status:** Pending`);
+        output.push(`${checkbox} **Status:** ${statusText}`);
         output.push(``);
 
         // Root comment
